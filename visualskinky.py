@@ -1355,9 +1355,23 @@ def main() -> None:
     parser.add_argument("--baud", type=int, default=115200, help="ESP32 serial speed (default: 115200)")
     parser.add_argument("--no-serial", action="store_true", help="Screen only: do not look for an ESP32")
     args = parser.parse_args()
-    esp32, esp32_status = open_esp32(args.port, args.baud, args.no_serial)
-
     here = os.path.dirname(os.path.abspath(__file__))
+
+    # A missing file gets a clear message (and the laps that do exist), not a traceback.
+    for flag, path in (("--live", args.live), ("--telemetry", args.telemetry)):
+        if path and not os.path.isfile(path):
+            print(f"\nFile not found: {path}  (given with {flag}, looked in {os.getcwd()})")
+            hid_dir = os.path.join(here, "data", "hid")
+            if os.path.isdir(hid_dir):
+                print("Single laps you can run live:")
+                for f in sorted(os.listdir(hid_dir)):
+                    if f.lower().endswith(".csv"):
+                        print(f"   python visualskinky.py --live {os.path.relpath(os.path.join(hid_dir, f))}")
+            print("On judging day, use the path of the file the judges give you "
+                  "(e.g. --live C:\\Users\\you\\Downloads\\hid_judging_single_lap.csv).")
+            sys.exit(1)
+
+    esp32, esp32_status = open_esp32(args.port, args.baud, args.no_serial)
     if args.track is None and os.path.exists(os.path.join(here, "data", "track.csv")):
         args.track = os.path.join(here, "data", "track.csv")
 
