@@ -20,6 +20,7 @@ class WheelCueState:
     buzzer_on: bool = False       # ON when coasting, OFF when providing power
     buzzer_freq_hz: int = 1050    # Pitch in Hz for synth audio
     mode_label: str = "POWER"
+    brake_led: bool = False       # amber BRAKE light: ON while the driver is braking
 
 
 def _smooth_closed_seam_1d(arr: np.ndarray, blend_half: int = 4) -> np.ndarray:
@@ -161,7 +162,7 @@ def evaluate_wheel_cues(
         # Simulated laps from simulate.py: show exactly what the strategy decided,
         # with braking as its own state so it never shows as POWER.
         if int(telemetry["lift_cue"]) == 0 and float(telemetry.get("brake_pct", 0.0)) > 0.0:
-            return WheelCueState(mode_label="BRAKE")  # all LEDs and buzzer off
+            return WheelCueState(mode_label="BRAKE", brake_led=True)  # amber BRAKE light; cue LEDs + buzzer off
         providing_power = int(telemetry["lift_cue"]) == 0
     else:
         dist_zone = float(track_info.get("dist_to_next_brake_m", 999.0))
@@ -992,6 +993,17 @@ def draw_steering_wheel_and_dashboard(
         )
     surface.blit(font_sm.render("THR", True, (180, 195, 215)), (bx - 1, dash_rect.y + 80))
 
+    # Brake pressure bar, left of the throttle bar.
+    brk = max(0.0, min(1.0, float(telemetry.get("brake_pct", 0.0)) / 100.0))
+    if cues.brake_led:
+        brk = max(brk, 0.12)  # light taps still show
+    kx = bx - 34
+    pygame.draw.rect(surface, (28, 36, 50), (kx, dash_rect.y + 14, 22, 62), border_radius=4)
+    fill_h = int(62 * brk)
+    if fill_h > 0:
+        pygame.draw.rect(surface, (255, 70, 60), (kx, dash_rect.y + 14 + (62 - fill_h), 22, fill_h), border_radius=4)
+    surface.blit(font_sm.render("BRK", True, (180, 195, 215)), (kx - 1, dash_rect.y + 80))
+
     wheel_surf = pygame.Surface((460, 360), pygame.SRCALPHA)
     wcx, wcy = 230, 185
 
@@ -1017,6 +1029,14 @@ def draw_steering_wheel_and_dashboard(
         pygame.draw.circle(wheel_surf, red_glow, (rx + 14, wcy - 44), 14, width=2)
     wheel_surf.blit(font_sm.render("RED LED", True, (255, 145, 150)), (wcx - 82, wcy - 24))
     wheel_surf.blit(font_sm.render("RED LED", True, (255, 145, 150)), (wcx + 34, wcy - 24))
+
+    # Amber BRAKE light across the top of the wheel (amber, not red: red means COAST).
+    brake_rect = pygame.Rect(wcx - 85, wcy - 100, 170, 26)
+    brake_on = cues.brake_led
+    pygame.draw.rect(wheel_surf, (255, 176, 0) if brake_on else (60, 46, 18), brake_rect, border_radius=8)
+    pygame.draw.rect(wheel_surf, (255, 226, 130) if brake_on else (105, 85, 40), brake_rect, width=2, border_radius=8)
+    brake_txt = font_sm.render("BRAKE", True, (30, 20, 0) if brake_on else (150, 125, 70))
+    wheel_surf.blit(brake_txt, brake_txt.get_rect(center=brake_rect.center))
 
     buz_bg = (255, 195, 40) if cues.buzzer_on else (38, 42, 52)
     buz_txt_col = (15, 18, 24) if cues.buzzer_on else (165, 175, 190)
