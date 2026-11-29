@@ -1,7 +1,6 @@
 # BCHacksMotorSport26
 FSAE EV lift-and-coast energy strategy, simulator replay and live HMI for BC Hacks 2026.
 
-
 How it works: the **algorithm** decides coast or go every 0.1 s -> the judges' **test.py**
 simulates the 22 laps with those decisions -> it is **scored** (/85) -> **visualskinky.py**
 replays the simulated laps with the score on screen.
@@ -13,6 +12,7 @@ replays the simulated laps with the score on screen.
 | `simulate.py` | Runs the algorithm through test.py's simulator, prints the score, saves laps + scores to `sim_laps/`. |
 | `visualskinky.py` | Cockpit visualiser: replays `sim_laps/` with score panel, coast zones on the minimap, low-battery warning. |
 | `test.py` | The organisers' judging harness, unmodified. |
+| `firmware/wheel_receiver/wheel_receiver.ino` | ESP32 sketch: the physical wheel (LEDs + buzzer) that mirrors the on-screen wheel. |
 | `data/` | `track.csv`, the 5 public datasets, and the 3 HID test laps in `data/hid/`. |
 | `params/` | `default.json`, `best.json` (current best), `history.jsonl` (every adopted improvement). |
 
@@ -65,3 +65,28 @@ Try values by hand without editing any file:
 python simulate.py --set lift_start_m=60 budget_gain_m=8 --save-params params/try1.json
 python simulate.py --params params/try1.json
 ```
+
+## ESP32 steering wheel
+
+`visualskinky.py` mirrors the on-screen wheel to an ESP32 over USB, in every mode (replay and `--live`):
+
+| Wheel | Blue LED | Red LED | Buzzer |
+| --- | --- | --- | --- |
+| POWER | on | off | off |
+| COAST | off | on | on (1050 Hz) |
+| BRAKE | off | off | off |
+
+Optional warning LED: on when the battery is below 5 % or the voltage is near the 392 V cutoff.
+
+1. Open `firmware/wheel_receiver/wheel_receiver.ino` in the Arduino IDE, set `BLUE_LED_PIN`, `RED_LED_PIN`,
+   `BUZZER_PIN` (and `WARN_LED_PIN` if you have one) to your wiring, and flash it (board: ESP32 Dev Module).
+2. Plug the ESP32 in and run the visualiser as usual - the ESP32 is found automatically:
+   ```
+   python visualskinky.py --live data/hid/hid_test_1_nominal_push.csv
+   ```
+   `--port COM3` picks the port by hand, `--no-serial` runs screen only. The bottom-left panel shows
+   `ESP32: COM3 (N ack)` - the ack count goes up as the board confirms each update.
+
+The link sends `lap,lap_distance_m,cum_energy_kwh,soc_pct,blue,red,buzzer,freq,warn` at 115200 baud on every
+change and every 0.5 s; the board switches everything off if it hears nothing for 2 s. If the cable is pulled,
+the visualiser carries on screen-only. Needs `pip install pyserial`.

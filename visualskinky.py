@@ -254,11 +254,15 @@ def build_telemetry_stream(
                 "bus_voltage_v": float(r.get("bus_voltage_v", 495.0)),
                 "soc_pct": float(r.get("soc_pct", 55.0)),
                 "dc_power_kw": float(r.get("dc_power_kw", 42.0)),
+                "cum_energy_kwh": float(r.get("cum_energy_kwh", 0.0)),
                 "_track": t_info,
             }
             if "lift_cue" in df.columns:  # simulated laps written by simulate.py
                 rec["lift_cue"] = int(r["lift_cue"])
                 rec["total_laps"] = int(r.get("total_laps", 22))
+            elif "lift_and_coast_active" in df.columns:  # race log format: play the cue stored in the file
+                rec["lift_cue"] = int(r["lift_and_coast_active"])
+                rec["total_laps"] = int(df["lap"].max())
             records.append(rec)
         if records:
             return records
@@ -1121,6 +1125,112 @@ def draw_battery_warning(surface: pygame.Surface, warn: BatteryWarning, soc_pct:
     surface.blit(s, s.get_rect(center=r.center))
 
 
+class Esp32Link:
+    """
+    Mirrors the on-screen wheel to an ESP32 over USB serial (firmware/wheel_receiver/wheel_receiver.ino).
+    One line per change, and the same line again every KEEPALIVE_S so the ESP32 knows the laptop is
+    there (it switches everything off after 2 s of silence):
+        lap,lap_distance_m,cum_energy_kwh,soc_pct,blue_led,red_led,buzzer_on,buzzer_freq_hz,warn
+    Never stops the visualiser: on any serial error it says so once and carries on screen-only.
+    """
+    # USB vendor IDs of the ESP32's own USB port (Espressif) and common USB-serial chips on ESP32 boards.
+    ESP32_VIDS = {0x303A: "Espressif", 0x10C4: "CP210x", 0x1A86: "CH340", 0x0403: "FTDI"}
+    KEEPALIVE_S = 0.5
+    BOOT_WAIT_S = 2.0  # opening the port resets most ESP32 boards
+
+    def __init__(self, port: str, baud: int = 115200) -> None:
+        import serial  # pyserial
+        import time as _time
+        self._time = _time
+        self.port = port
+        self.ser = serial.serial_for_url(port, baudrate=baud, timeout=0, write_timeout=0.05)
+        if not port.startswith("loop://"):
+            print(f"ESP32: connected on {port}, waiting {self.BOOT_WAIT_S:.0f} s for it to boot ...")
+            _time.sleep(self.BOOT_WAIT_S)
+        self.ser.reset_input_buffer()
+        self.ser.reset_output_buffer()
+        self.last_line, self.last_t = "", 0.0
+        self.sent = self.acks = 0
+        self._rx = b""
+        self.status = f"{port}"
+
+    @classmethod
+    def find_port(cls) -> Optional[str]:
+        try:
+            from serial.tools import list_ports
+        except ImportError:
+            return None
+        ports = [p for p in list_ports.comports() if p.vid in cls.ESP32_VIDS]
+        ports.sort(key=lambda p: p.vid != 0x303A)  # prefer Espressif's own USB port
+        return ports[0].device if ports else None
+
+    def update(self, frame: Dict, cues: "WheelCueState", warn_level: int) -> None:
+        if self.ser is None:
+            return
+        line = "%d,%.1f,%.3f,%.1f,%d,%d,%d,%d,%d\n" % (
+            int(frame.get("lap", 0)), float(frame.get("lap_distance_m", 0.0)),
+            float(frame.get("cum_energy_kwh", 0.0)), float(frame.get("soc_pct", 0.0)),
+            int(cues.blue_led), int(cues.red_led), int(cues.buzzer_on), int(cues.buzzer_freq_hz), int(warn_level))
+        # Only the wheel state (fields 5-9) decides "changed"; position/SoC ride along.
+        key = line.rsplit(",", 5)[1:]
+        now = self._time.monotonic()
+        if key == self.last_line and now - self.last_t < self.KEEPALIVE_S:
+            self._read_acks()
+            return
+        try:
+            self.ser.write(line.encode("ascii"))
+            self.sent += 1
+            self.last_line, self.last_t = key, now
+            self._read_acks()
+        except Exception as e:  # unplugged mid-run etc.
+            print(f"ESP32: lost the connection ({e}) - carrying on with the screen only.")
+            self.status = "lost"
+            self.close(send_off=False)
+
+    def _read_acks(self) -> None:
+        try:
+            n = self.ser.in_waiting
+            if n:
+                self._rx += self.ser.read(n)
+                *lines, self._rx = self._rx.split(b"\n")
+                self.acks += sum(1 for ln in lines if ln.startswith(b"ACK"))
+        except Exception:
+            pass
+
+    def close(self, send_off: bool = True) -> None:
+        if self.ser is None:
+            return
+        try:
+            if send_off:
+                self.ser.write(b"0,0,0,0,0,0,0,0,0\n")  # everything off
+                self.ser.flush()
+            self.ser.close()
+        except Exception:
+            pass
+        self.ser = None
+
+
+def open_esp32(port: Optional[str], baud: int, disabled: bool) -> Tuple[Optional[Esp32Link], str]:
+    """(link, status text): the ESP32 on --port, or the one found automatically, or None (screen only)."""
+    if disabled:
+        return None, "off"
+    try:
+        import serial  # noqa: F401
+    except ImportError:
+        print("ESP32: pyserial is not installed (pip install pyserial) - screen only.")
+        return None, "no pyserial"
+    port = port or Esp32Link.find_port()
+    if not port:
+        print("ESP32: none found - screen only. Plug it in, or use --port COM3.")
+        return None, "none"
+    try:
+        link = Esp32Link(port, baud)
+        return link, link.status
+    except Exception as e:
+        print(f"ESP32: could not open {port} ({e}) - screen only.")
+        return None, "error"
+
+
 def _load_module(name: str, path: str):
     """Import a .py file by path, fresh every call (this is how test.py loads a submission)."""
     import importlib.util
@@ -1156,7 +1266,8 @@ def build_live_stream(track_df: pd.DataFrame, official, official_track: pd.DataF
             "time_s": pkt["time_s"], "lap": pkt["lap"], "lap_distance_m": dist, "speed_kmh": pkt["speed_kmh"],
             "throttle_pct": pkt["throttle_pct"], "brake_pct": pkt["brake_pct"],
             "bus_voltage_v": pkt["bus_voltage_v"], "soc_pct": pkt["soc_pct"],
-            "dc_power_kw": float(r["dc_power_kw"]), "lift_cue": 0, "total_laps": official.TOTAL_LAPS,
+            "dc_power_kw": float(r["dc_power_kw"]), "cum_energy_kwh": pkt["cum_energy_kwh"],
+            "lift_cue": 0, "total_laps": official.TOTAL_LAPS,
             "_track": sample_track_at_distance(track_df, dist), "_pkt": pkt,
             "_ctx": official.lookup_track_context(official_track, dist),
         })
@@ -1215,7 +1326,12 @@ def main() -> None:
     parser.add_argument("--sim-dir", type=str, default=None,
                         help="Folder of simulated laps from simulate.py (default: sim_laps next to this file)")
     parser.add_argument("--synthetic", action="store_true", help="Play the built-in synthetic stint instead")
+    parser.add_argument("--port", type=str, default=None,
+                        help="ESP32 serial port, e.g. COM3 (default: found automatically)")
+    parser.add_argument("--baud", type=int, default=115200, help="ESP32 serial speed (default: 115200)")
+    parser.add_argument("--no-serial", action="store_true", help="Screen only: do not look for an ESP32")
     args = parser.parse_args()
+    esp32, esp32_status = open_esp32(args.port, args.baud, args.no_serial)
 
     here = os.path.dirname(os.path.abspath(__file__))
     if args.track is None and os.path.exists(os.path.join(here, "data", "track.csv")):
@@ -1349,11 +1465,15 @@ def main() -> None:
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 audio.update(False, 1000, mute=True)
+                if esp32:
+                    esp32.close()
                 pygame.quit()
                 sys.exit(0)
             elif event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_ESCAPE:
                     audio.update(False, 1000, mute=True)
+                    if esp32:
+                        esp32.close()
                     pygame.quit()
                     sys.exit(0)
                 elif event.key == pygame.K_SPACE:
@@ -1446,6 +1566,10 @@ def main() -> None:
             frame["dc_power_kw"] = 0.0
 
         audio.update(cues.buzzer_on, cues.buzzer_freq_hz, mute=args.mute)
+        if esp32:
+            esp32.update(frame, cues, warn.level)
+            if esp32.ser is None:
+                esp32, esp32_status = None, "lost"
 
         screen.fill((12, 15, 22))
         horizon_y = 260
@@ -1523,6 +1647,8 @@ def main() -> None:
             "[[ / ]] Speed   [C] Strategy",
             "[P] POWER  [O] COAST",
         ]
+        controls_lines[3] = ("[P]/[O] Force  ESP32: " + (f"{esp32.status} ({esp32.acks} ack)" if esp32
+                                                        else esp32_status))
         if live:
             controls_lines += [f"[1-{len(datasets)}]/[TAB] Test lap", "Loops with a fresh step()"]
         elif simulated:

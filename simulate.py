@@ -55,6 +55,8 @@ def main():
     ap.add_argument("--params", help="JSON file of param overrides")
     ap.add_argument("--set", nargs="*", default=[], metavar="NAME=VALUE", help="param overrides")
     ap.add_argument("--save-params", help="write the full param set used to this JSON file")
+    ap.add_argument("--full-csv-dir", help="also write each simulated race as a full 21-column CSV, in the same "
+                                           "format as the BC_Hacks_*.csv race logs, into this folder")
     args = ap.parse_args()
 
     strat = load_strategy(args.strategy)
@@ -99,6 +101,10 @@ def main():
         # Same simulation again to keep the step-by-step trace for the visualiser.
         trace, _ = official.simulate_trace(df, track_df, strat.make_step(params), ir_scale=ir_scale)
         save_trace(trace, df, os.path.join(args.out_dir, f"{name}.csv"))
+        if args.full_csv_dir:
+            os.makedirs(args.full_csv_dir, exist_ok=True)
+            save_full_csv(trace, df, os.path.join(args.full_csv_dir,
+                                                  os.path.splitext(filename)[0] + "_strategy.csv"))
 
         b = res.score_breakdown
         print(f"{name:<18} {'PASS' if res.passed_gate else 'FAIL':<6} "
@@ -124,6 +130,61 @@ def main():
             json.dump(summary, f, indent=2)
     print(f"\nWeighted score: {weighted / total_w:.2f} / 85   (public datasets only; judges add a hidden one)")
     print(f"Simulated laps saved in {os.path.relpath(args.out_dir, ROOT)}  ->  watch them: python visualskinky.py")
+
+
+FULL_COLUMNS = ["time_s", "lap", "stint_phase", "lap_time_s", "lap_distance_m", "total_distance_m", "speed_kmh",
+                "motor_rpm", "throttle_pct", "brake_pct", "lift_and_coast_active", "motor_torque_nm", "dc_power_kw",
+                "bus_voltage_v", "bus_current_a", "soc_pct", "cum_energy_kwh", "pos_x_m", "pos_z_m", "g_lat", "g_long"]
+
+
+def save_full_csv(trace, src, path):
+    """
+    The simulated race as a full race log, same 21 columns as the BC_Hacks_*.csv files.
+    Taken from test.py's simulation: time, speed, power, voltage, SoC, energy, lift cue.
+    Kept from the source log (same place on track, same driver inputs): lap, phase, distances,
+    positions, brake. Derived from those: throttle (0 where our cue cut the power), motor rpm
+    (fixed gear: scales with speed), torque (power / shaft speed, max 150 Nm), current
+    (power / voltage), lateral g (scales with speed^2), longitudinal g (from the speed change).
+    """
+    import numpy as np
+    import pandas as pd
+    v_sim = trace["speed_kmh"].values
+    v_src = src["speed_kmh"].values
+    ratio = np.where(v_src > 1.0, v_sim / np.maximum(v_src, 1.0), 1.0)
+    rpm = src["motor_rpm"].values * ratio
+    p_kw = trace["dc_power_kw"].values
+    omega = rpm * 2.0 * np.pi / 60.0
+    torque = np.where(omega > 10.0, np.minimum(150.0, p_kw * 1000.0 / np.maximum(omega, 10.0)), 0.0)
+    t = trace["time_s"].values
+    lap = src["lap"].values
+    lap_start = pd.Series(t).groupby(lap).transform("min").values
+    dv = np.diff(v_sim / 3.6, prepend=v_sim[0] / 3.6)
+    dt = np.diff(t, prepend=t[0] - 0.1)
+    cut = (trace["lift_cue"].values == 1) & (src["throttle_pct"].values > 5.0)  # test.py cut the power here
+    out = pd.DataFrame({
+        "time_s": t.round(2),
+        "lap": lap,
+        "stint_phase": src["stint_phase"].values,
+        "lap_time_s": (t - lap_start).round(2),
+        "lap_distance_m": src["lap_distance_m"].values,
+        "total_distance_m": src["total_distance_m"].values,
+        "speed_kmh": v_sim.round(2),
+        "motor_rpm": rpm.round(1),
+        "throttle_pct": np.where(cut, 0.0, src["throttle_pct"].values).round(1),
+        "brake_pct": src["brake_pct"].values,
+        "lift_and_coast_active": trace["lift_cue"].values.astype(int),
+        "motor_torque_nm": torque.round(1),
+        "dc_power_kw": p_kw.round(2),
+        "bus_voltage_v": trace["bus_voltage_v"].values.round(2),
+        "bus_current_a": (p_kw * 1000.0 / np.maximum(trace["bus_voltage_v"].values, 1.0)).round(2),
+        "soc_pct": trace["soc_pct"].values.round(3),
+        "cum_energy_kwh": trace["cum_energy_kwh"].values.round(4),
+        "pos_x_m": src["pos_x_m"].values,
+        "pos_z_m": src["pos_z_m"].values,
+        "g_lat": (src["g_lat"].values * ratio ** 2).round(3),
+        "g_long": (dv / np.maximum(dt, 1e-3) / 9.81).round(3),
+    })
+    out[FULL_COLUMNS].to_csv(path, index=False)
 
 
 def save_trace(trace, src, path):
