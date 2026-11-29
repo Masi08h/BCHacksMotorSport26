@@ -1076,11 +1076,41 @@ def draw_score_panel(
         surface.blit(font_sm.render(txt, True, col), (x, y + 56 + i * 21))
 
 
-def draw_battery_warning(surface: pygame.Surface, soc_pct: float, volt_v: float, font: pygame.font.Font) -> None:
-    """Steady (non-flashing) warning when the pack is nearly empty or close to the 392 V cutoff."""
-    if volt_v < 397.0:
-        text, col = f"VOLTAGE {volt_v:.0f} V - NEAR 392 V CUTOFF", (255, 75, 75)
-    elif soc_pct < 5.0:
+class BatteryWarning:
+    """
+    Low-battery / low-voltage warning that cannot flicker on noisy sensors:
+    the voltage is smoothed, the warning comes on at once, and it only goes off after the
+    reading has been clear for HOLD_S seconds of race time.
+    """
+    HOLD_S = 3.0
+
+    def __init__(self) -> None:
+        self.v_filt: Optional[float] = None
+        self.level = 0          # 0 none, 1 low SoC (amber), 2 voltage near cutoff (red)
+        self.clear_for = 0.0
+
+    def reset(self) -> None:
+        self.__init__()
+
+    def update(self, soc_pct: float, volt_v: float, race_dt_s: float) -> int:
+        a = 1.0 - math.exp(-max(race_dt_s, 0.0) / 0.5)  # ~0.5 s smoothing
+        self.v_filt = volt_v if self.v_filt is None else self.v_filt + a * (volt_v - self.v_filt)
+        want = 2 if self.v_filt < 397.0 else (1 if soc_pct < 5.0 else 0)
+        if want >= self.level:
+            self.level, self.clear_for = want, 0.0
+        else:
+            self.clear_for += race_dt_s
+            if self.clear_for >= self.HOLD_S:
+                self.level, self.clear_for = want, 0.0
+        return self.level
+
+
+def draw_battery_warning(surface: pygame.Surface, warn: BatteryWarning, soc_pct: float,
+                         font: pygame.font.Font) -> None:
+    """Steady (non-flashing) banner for the current BatteryWarning level."""
+    if warn.level == 2:
+        text, col = f"VOLTAGE {warn.v_filt:.0f} V - NEAR 392 V CUTOFF", (255, 75, 75)
+    elif warn.level == 1:
         text, col = f"LOW BATTERY {soc_pct:.1f}% - SAVE ENERGY", (255, 190, 60)
     else:
         return
@@ -1089,6 +1119,70 @@ def draw_battery_warning(surface: pygame.Surface, soc_pct: float, volt_v: float,
     pygame.draw.rect(surface, col, r, width=3, border_radius=10)
     s = font.render(text, True, col)
     surface.blit(s, s.get_rect(center=r.center))
+
+
+def _load_module(name: str, path: str):
+    """Import a .py file by path, fresh every call (this is how test.py loads a submission)."""
+    import importlib.util
+    import warnings
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # test.py has harmless "\_" escape warnings
+        spec.loader.exec_module(mod)
+    return mod
+
+
+def build_live_stream(track_df: pd.DataFrame, official, official_track: pd.DataFrame,
+                      csv_path: str) -> List[Dict]:
+    """
+    One record per CSV row for live playback. Each record carries the exact packets the judges
+    feed to step(): '_pkt' (telemetry dict, same fields as test.py) and '_ctx' (test.py's own
+    track lookup). 'lift_cue' is filled in live, when the row is fed.
+    """
+    df = official.load_clean_csv(csv_path)
+    records: List[Dict] = []
+    for _, r in df.iterrows():
+        dist = float(r["lap_distance_m"])
+        pkt = {
+            "time_s": float(r["time_s"]), "lap": int(r["lap"]), "lap_distance_m": dist,
+            "total_distance_m": float(r["total_distance_m"]), "speed_kmh": float(r["speed_kmh"]),
+            "throttle_pct": float(r["throttle_pct"]), "brake_pct": float(r["brake_pct"]),
+            "bus_voltage_v": float(r["bus_voltage_v"]), "bus_current_a": float(r["bus_current_a"]),
+            "soc_pct": float(r["soc_pct"]), "cum_energy_kwh": float(r["cum_energy_kwh"]),
+            "g_lat": float(r["g_lat"]), "g_long": float(r["g_long"]), "total_laps": official.TOTAL_LAPS,
+        }
+        records.append({
+            "time_s": pkt["time_s"], "lap": pkt["lap"], "lap_distance_m": dist, "speed_kmh": pkt["speed_kmh"],
+            "throttle_pct": pkt["throttle_pct"], "brake_pct": pkt["brake_pct"],
+            "bus_voltage_v": pkt["bus_voltage_v"], "soc_pct": pkt["soc_pct"],
+            "dc_power_kw": float(r["dc_power_kw"]), "lift_cue": 0, "total_laps": official.TOTAL_LAPS,
+            "_track": sample_track_at_distance(track_df, dist), "_pkt": pkt,
+            "_ctx": official.lookup_track_context(official_track, dist),
+        })
+    return records
+
+
+def draw_live_panel(surface: pygame.Surface, rect: pygame.Rect, name: str, i: int, n: int, stats: Dict,
+                    n_rows: int, playback_speed: float, font_md: pygame.font.Font,
+                    font_sm: pygame.font.Font) -> None:
+    """Live HID judging panel: proves every row goes through the submitted step() in real time."""
+    pygame.draw.rect(surface, (12, 16, 23), rect, border_radius=10)
+    pygame.draw.rect(surface, (62, 82, 112), rect, width=2, border_radius=10)
+    x, y = rect.x + 12, rect.y + 10
+    surface.blit(font_md.render(f"LIVE  {name}  ({i + 1}/{n})", True, (230, 238, 250)), (x, y))
+    surface.blit(font_sm.render("step() from team_submission.py", True, (120, 235, 165)), (x, y + 28))
+    times = stats["step_ms"]
+    avg = sum(times) / len(times) if times else 0.0
+    lines = [
+        (f"Rows fed {stats['fed']}/{n_rows} at 10 Hz ({playback_speed:.4g}x)", (210, 225, 245)),
+        (f"step(): avg {avg:.3f} ms   max {max(times, default=0.0):.3f} ms", (210, 225, 245)),
+        (f"Rows skipped: {stats['skipped']}   Slow frames: {stats['slow_frames']}", (155, 172, 195)),
+        (f"Lift cues: {stats['lifts']}   On/off switches: {stats['switches']}", (155, 172, 195)),
+        (f"Coast this lap: {len(stats['coast_m'])} m", (255, 140, 145)),
+    ]
+    for k, (txt, col) in enumerate(lines):
+        surface.blit(font_sm.render(txt, True, col), (x, y + 52 + k * 21))
 
 
 def _sim_laps_out_of_date(scores_path: str, submission_path: str) -> bool:
@@ -1111,7 +1205,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="EV Driver POV + Minimap + Power/Coast Wheel Cue Simulator")
     parser.add_argument("--track", type=str, default=None, help="Path to track.csv")
     parser.add_argument("--telemetry", type=str, default=None, help="Path to telemetry CSV (optional)")
-    parser.add_argument("--speed", type=float, default=0.25, help="Initial playback speed multiplier (default: 0.25)")
+    parser.add_argument("--speed", type=float, default=None,
+                        help="Initial playback speed multiplier (default: 1 = real time for --live, else 0.25)")
+    parser.add_argument("--live", type=str, default=None,
+                        help="Live judging mode: stream this CSV (e.g. data/hid/hid_test_1_nominal_push.csv) row by "
+                             "row through team_submission.py's step() in real time")
     parser.add_argument("--mute", action="store_true", help="Mute synthesized buzzer audio")
     parser.add_argument("--lap", type=int, default=1, help="Lap to start playback from (default: 1)")
     parser.add_argument("--sim-dir", type=str, default=None,
@@ -1127,7 +1225,18 @@ def main() -> None:
     # every dataset in sim_laps/, running simulate.py first if it has not been run yet.
     scores: Dict = {}
     datasets: List[Tuple[str, str]] = []  # (name, csv path)
-    if not args.synthetic:
+    live = args.live is not None
+    if args.speed is None:
+        args.speed = 1.0 if live else 0.25
+    if live:
+        # Every CSV in the same folder can be switched to with 1-9 / TAB.
+        live_dir = os.path.dirname(os.path.abspath(args.live))
+        files = sorted(f for f in os.listdir(live_dir) if f.lower().endswith(".csv"))
+        datasets = [(os.path.splitext(f)[0], os.path.join(live_dir, f)) for f in files]
+        official = _load_module("official_test", os.path.join(here, "test.py"))
+        official_track = official.load_clean_csv(args.track or os.path.join(here, "data", "track.csv"))
+        submission_path = os.path.join(here, "team_submission.py")
+    elif not args.synthetic:
         sim_dir = args.sim_dir or (os.path.dirname(os.path.abspath(args.telemetry)) if args.telemetry
                                    else os.path.join(here, "sim_laps"))
         scores_path = os.path.join(sim_dir, "scores.json")
@@ -1144,7 +1253,9 @@ def main() -> None:
             if tel_name not in [n for n, _ in datasets]:
                 datasets = [(tel_name, args.telemetry)] + datasets
     ds_index = 0
-    if args.telemetry:
+    if live:
+        ds_index = [p for _, p in datasets].index(os.path.join(live_dir, os.path.basename(args.live)))
+    elif args.telemetry:
         ds_index = [n for n, _ in datasets].index(os.path.splitext(os.path.basename(args.telemetry))[0])
 
     pygame.init()
@@ -1168,7 +1279,10 @@ def main() -> None:
             msg = f"Loading {datasets[i][0]} ..." if datasets else "Loading ..."
             screen.blit(font_md.render(msg, True, (210, 225, 245)), (40, 40))
             pygame.display.flip()
-            s = build_telemetry_stream(track_df, datasets[i][1] if datasets else None)
+            if live:
+                s = build_live_stream(track_df, official, official_track, datasets[i][1])
+            else:
+                s = build_telemetry_stream(track_df, datasets[i][1] if datasets else None)
             starts: Dict[int, int] = {}
             coast: Dict[int, set] = {}
             for j, fr in enumerate(s):
@@ -1192,6 +1306,42 @@ def main() -> None:
     force_mode: Optional[str] = None
     base_steps_per_sec = 10.0 if simulated else 3.0  # simulated laps are 10 Hz: 1x = real time
     lap_length_m = 993.85
+    warn = BatteryWarning()
+
+    # ---- Live judging mode: every row goes through step() exactly once, in order, as it is reached.
+    L: Dict = {}
+
+    def live_reset() -> None:
+        """Fresh step() (module reloaded, like test.py does per run) and fresh stats."""
+        L["step"] = _load_module("team_submission_live", submission_path).step
+        L.update(fed_to=-1, fed=0, step_ms=[], slow_frames=0, skipped=0, lifts=0, switches=0, prev=0,
+                 coast_m=set(), lap=None)
+        warn.reset()
+
+    def live_feed(upto: int) -> None:
+        import time as _time
+        for j in range(L["fed_to"] + 1, upto + 1):
+            rec = stream[j]
+            t_start = _time.perf_counter()
+            out = L["step"](dict(rec["_pkt"]), dict(rec["_ctx"])) or {}
+            L["step_ms"].append((_time.perf_counter() - t_start) * 1000.0)
+            cue = 1 if int(out.get("lift_cue", 0)) > 0 else 0
+            rec["lift_cue"] = cue
+            if rec["lap"] != L["lap"]:
+                L["lap"], L["coast_m"] = rec["lap"], set()
+            if cue != L["prev"]:
+                L["switches"] += 1
+                L["lifts"] += cue
+            if cue:
+                L["coast_m"].add(int(round(float(rec["lap_distance_m"]))))
+            L["prev"] = cue
+        L["fed_to"] = max(L["fed_to"], upto)
+        L["fed"] = L["fed_to"] + 1
+
+    if live:
+        idx = 0
+        live_reset()
+        live_feed(0)
 
     while True:
         dt = min(clock.tick(60) / 1000.0, 0.05)
@@ -1227,8 +1377,10 @@ def main() -> None:
                         ds_index = new_i
                         stream, lap_starts, coast_spots = load_dataset(ds_index)
                         total_laps = int(stream[0].get("total_laps", 22))
-                        idx = lap_starts.get(min(cur_lap, max(lap_starts)), 0)
+                        idx = 0 if live else lap_starts.get(min(cur_lap, max(lap_starts)), 0)
                         step_accum, shown_speed = 0.0, None
+                        if live:
+                            live_reset()
                 elif event.key in (pygame.K_LEFT, pygame.K_RIGHT) and lap_starts:
                     # Jump to the start of the previous / next lap.
                     cur_lap = int(stream[idx]["lap"])
@@ -1241,8 +1393,18 @@ def main() -> None:
         if not paused and len(stream) > 0:
             step_accum += playback_speed * base_steps_per_sec * dt
             while step_accum >= 1.0:
-                idx = (idx + 1) % len(stream)
+                nxt = (idx + 1) % len(stream)
+                if live and nxt == 0:  # end of the lap file: feed the last rows, then start a fresh run
+                    live_feed(len(stream) - 1)
+                    live_reset()
+                idx = nxt
                 step_accum -= 1.0
+            if live and clock.get_time() > 50:  # frame took > 50 ms (< 20 fps)
+                L["slow_frames"] += 1
+        if live:
+            if idx < L["fed_to"]:  # jumped back (lap / file keys): start a fresh run of step()
+                live_reset()
+            live_feed(idx)
 
         f0 = dict(stream[idx])
         t0 = dict(f0.pop("_track"))
@@ -1335,15 +1497,21 @@ def main() -> None:
             car_z=track_info["pos_z_m"],
             providing_power=(cues.mode_label == "POWER"),
             font=font_sm,
-            coast_m=coast_spots.get(int(frame["lap"])) if simulated else None,
+            coast_m=(L["coast_m"] if live else coast_spots.get(int(frame["lap"]))) if simulated else None,
         )
 
         if simulated:
             name = datasets[ds_index][0] if datasets else "simulated laps"
-            draw_score_panel(screen, pygame.Rect(16, 16, 392, 196), name, ds_index, len(datasets),
-                             scores.get("datasets", {}).get(name), scores.get("weighted_score"),
-                             len(coast_spots.get(int(frame["lap"]), ())), font_md, font_sm)
-            draw_battery_warning(screen, float(frame["soc_pct"]), float(frame["bus_voltage_v"]), font_md)
+            if live:
+                draw_live_panel(screen, pygame.Rect(16, 16, 392, 176), name, ds_index, len(datasets), L,
+                                len(stream), playback_speed, font_md, font_sm)
+            else:
+                draw_score_panel(screen, pygame.Rect(16, 16, 392, 196), name, ds_index, len(datasets),
+                                 scores.get("datasets", {}).get(name), scores.get("weighted_score"),
+                                 len(coast_spots.get(int(frame["lap"]), ())), font_md, font_sm)
+            warn.update(float(frame["soc_pct"]), float(frame["bus_voltage_v"]),
+                        0.0 if paused else playback_speed * dt)
+            draw_battery_warning(screen, warn, float(frame["soc_pct"]), font_md)
 
         ctrl_rect = pygame.Rect(16, 578, 305, 146)
         pygame.draw.rect(surface=screen, color=(12, 16, 23), rect=ctrl_rect, border_radius=10)
@@ -1355,7 +1523,9 @@ def main() -> None:
             "[[ / ]] Speed   [C] Strategy",
             "[P] POWER  [O] COAST",
         ]
-        if simulated:
+        if live:
+            controls_lines += [f"[1-{len(datasets)}]/[TAB] Test lap", "Loops with a fresh step()"]
+        elif simulated:
             controls_lines += ["[1-5]/[TAB] Dataset", "[<- / ->] Prev / next lap"]
         for i, line in enumerate(controls_lines):
             col = (210, 225, 245) if i == 0 else (155, 172, 195)

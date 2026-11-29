@@ -26,6 +26,22 @@ Visualiser keys: **1-5 / Tab** dataset, **<- / ->** previous / next lap, **Space
 **[ / ]** slower / faster (1x = real time), **P / O** force POWER / COAST, **C** back to the strategy,
 **Esc** quit.
 
+## Live HMI judging
+
+The judges stream a single-lap CSV row by row into `step()` and watch the display react.
+Live mode does exactly that, at 1x real time (10 rows/s):
+
+```
+python visualskinky.py --live data/hid/hid_test_1_nominal_push.csv     # pre-flight check
+python visualskinky.py --live hid_judging_single_lap.csv               # the judges' file, on the day
+```
+
+* Every row goes through the real `step()` from `team_submission.py` exactly once, in order
+  (the file is loaded fresh, the way test.py loads it); the cue on the wheel is that row's answer.
+* The panel shows rows fed, rows skipped, `step()` time and slow frames (system integration).
+* The low-battery / voltage banner is smoothed and held for 3 s, so noisy voltage cannot make it flicker.
+* **1-9 / Tab** switches between the CSVs in the same folder; the lap loops with a fresh `step()`.
+
 ## Overnight optimization
 
 ```

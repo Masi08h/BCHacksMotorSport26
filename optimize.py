@@ -6,7 +6,7 @@ official test.py simulator, and automatically makes the best verified result the
     python optimize.py --hours 8       # run for 8 hours, then finish up
     python optimize.py --fresh         # forget earlier runs and start a new search
 
-Safe to stop at any time: every try is saved to optuna/journal.log, and running the same
+Safe to stop at any time: every try is saved to optuna/journal_v<N>.log, and running the same
 command again resumes where it left off.
 
 How a try is scored
@@ -14,7 +14,10 @@ How a try is scored
   stress  - 9 Monte Carlo variants standing in for the judges' hidden test: every dataset with
             a weaker battery (+25 % resistance), the two low-SoC drivers with +30 %, and two
             datasets with random sensor noise (fixed seeds, so every try sees the same variants)
-  objective = 0.5 * public + 0.5 * stress  (a try that only wins the public files loses)
+  hid     - live-judging check on the 3 single-lap HID test files (/15, like the HMI rubric):
+            the rows go straight through step() as the judges will feed them; points for a
+            cue on every real corner approach, minus points for short flickering pulses
+  objective = 0.5 * public + 0.5 * stress + hid  (a try that only wins the public files loses)
 
 When a try beats the best so far and passes every safety gate on the public datasets, it is
 written straight into PARAMS in team_submission.py (and params/best.json). When the run ends,
@@ -50,12 +53,23 @@ DATA = os.path.join(ROOT, "data")
 SUBMISSION = os.path.join(ROOT, "team_submission.py")
 OPT_DIR = os.path.join(ROOT, "optuna")
 STOP_FILE = os.path.join(ROOT, "STOP")
+# Bump when the scoring changes: each version keeps its own journal, so old scores never mix in.
+OBJECTIVE_VERSION = 2
+HID_FILES = ["hid_test_1_nominal_push.csv", "hid_test_2_low_soc_sag.csv", "hid_test_3_noisy_chatter.csv"]
 
 # Search space: name -> (low, high) for numbers, or a list of choices.
 SPACE = {
     "lift_start_m": (15.0, 85.0),
     "lift_end_m": (0.0, 25.0),
-    "tight_corner_m": (0.0, 40.0),
+    "tight_corner_m": (40.0, 60.0),  # the judges watch for cues in corners < 40 m: never below 40
+    "coast_cue": [True, False],
+    "coast_cue_start_m": (30.0, 85.0),
+    "coast_cue_end_m": (10.0, 30.0),
+    "coast_cue_max_throttle_pct": (0.0, 5.0),  # <= 5 %: test.py does not cut power, so the cue is free
+    "coast_cue_release_pct": (5.0, 50.0),
+    "coast_cue_min_speed_kmh": (0.0, 90.0),
+    "coast_cue_min_s": (0.0, 2.0),
+    "coast_cue_brake_clear_s": (0.0, 2.0),
     "min_speed_kmh": (0.0, 110.0),
     "min_throttle_pct": (0.0, 60.0),
     "latch": [True, False],
@@ -91,6 +105,59 @@ def _worker_init():
     # "Never lift" baselines do not depend on our params: compute once per worker.
     _W["orig"] = {name: official.simulate_trace(df, _W["track"], lambda t, k: {"lift_cue": 0}, ir)[1]
                   for _, name, df, ir, _ in _W["runs"]}
+    _W["hid"] = [_hid_rows(f) for f in HID_FILES]
+
+
+def _hid_rows(fname):
+    """The (telemetry, track) packets of one HID lap, plus each row's approach id and judge window."""
+    df = official.load_clean_csv(os.path.join(DATA, "hid", fname))
+    rows, approach, in_brake_zone = [], 0, False
+    for _, r in df.iterrows():
+        pkt = {k: float(r[k]) for k in ("time_s", "lap_distance_m", "total_distance_m", "speed_kmh",
+                                        "throttle_pct", "brake_pct", "bus_voltage_v", "bus_current_a",
+                                        "soc_pct", "cum_energy_kwh", "g_lat", "g_long")}
+        pkt["lap"], pkt["total_laps"] = int(r["lap"]), official.TOTAL_LAPS
+        ctx = official.lookup_track_context(_W["track"], pkt["lap_distance_m"])
+        braking = pkt["brake_pct"] > 0 or ctx["braking_zone"] == 1
+        if braking and not in_brake_zone:
+            approach += 1  # a braking zone starts: the next rows belong to the next approach
+        in_brake_zone = braking
+        # The judges' window: 10-85 m before braking, off the brakes, not in a corner < 40 m.
+        window = (10.0 <= ctx["dist_to_next_brake_m"] <= 85.0 and not braking and ctx["corner_radius_m"] >= 40.0)
+        rows.append((pkt, ctx, approach, window))
+    return rows
+
+
+def _runs(flags):
+    """[(start, length)] of consecutive True values."""
+    out, start = [], None
+    for i, f in enumerate(list(flags) + [False]):
+        if f and start is None:
+            start = i
+        elif not f and start is not None:
+            out.append((start, i - start))
+            start = None
+    return out
+
+
+def hid_points(params):
+    """
+    0-15: how the cues would look in the live HMI judging, on the 3 HID laps.
+    coverage - share of the judges' approach windows lasting >= 0.5 s (10-85 m before braking,
+               brake off, corner >= 40 m) where the cue is on for at least half the window
+    flicker  - every cue blip shorter than 0.3 s costs 10 % of that lap's points
+    (on this twisty track no window is longer than ~0.8 s at HID-lap speeds)
+    """
+    total = 0.0
+    for rows in _W["hid"]:
+        step = strategy.make_step(params)
+        cues = [step(dict(p), dict(c))["lift_cue"] for p, c, _, _ in rows]
+        windows = [(s, n) for s, n in _runs(w for *_, w in rows) if n >= 5]
+        covered = sum(1 for s, n in windows if sum(cues[s:s + n]) >= 0.5 * n)
+        coverage = covered / len(windows) if windows else 1.0
+        short = sum(1 for _, n in _runs(cues) if n < 3)
+        total += coverage * max(0.0, 1.0 - 0.10 * short)
+    return 15.0 * total / len(_W["hid"])
 
 
 def _load(fname, noise_seed):
@@ -135,8 +202,9 @@ def evaluate(params):
             stress.append(s)
     public = pub_sum / pub_w
     stress_avg = sum(stress) / len(stress)
-    return {"objective": 0.5 * public + 0.5 * stress_avg, "public": public, "stress": stress_avg,
-            "public_pass": all_public_pass, "detail": detail}
+    hid = hid_points(params)
+    return {"objective": 0.5 * public + 0.5 * stress_avg + hid, "public": public, "stress": stress_avg,
+            "hid": hid, "public_pass": all_public_pass, "detail": detail}
 
 
 def suggest(trial):
@@ -158,7 +226,7 @@ def write_params_into_submission(params, info):
         if n != 1:
             raise RuntimeError(f"could not find {k!r} in PARAMS of team_submission.py")
     stamp = (f"# AUTO-TUNED by optimize.py {datetime.now():%Y-%m-%d %H:%M} | public {info['public']:.2f}/85 | "
-             f"stress {info['stress']:.2f}/85 | objective {info['objective']:.2f}")
+             f"stress {info['stress']:.2f}/85 | HID {info.get('hid', 0):.1f}/15 | objective {info['objective']:.2f}")
     if "# AUTO-TUNED" in src:
         src = re.sub(r"# AUTO-TUNED[^\n]*", lambda m: stamp, src, count=1)
     else:
@@ -217,7 +285,7 @@ def main():
     args = ap.parse_args()
 
     os.makedirs(OPT_DIR, exist_ok=True)
-    journal = os.path.join(OPT_DIR, "journal.log")
+    journal = os.path.join(OPT_DIR, f"journal_v{OBJECTIVE_VERSION}.log")
     if args.fresh and os.path.exists(journal):
         os.remove(journal)
     if os.path.exists(STOP_FILE):
@@ -236,6 +304,7 @@ def main():
         for t in done:
             if t.user_attrs.get("public_pass") and (best is None or t.value > best["objective"]):
                 best = {"objective": t.value, "public": t.user_attrs["public"], "stress": t.user_attrs["stress"],
+                        "hid": t.user_attrs.get("hid", 0.0),
                         "params": t.user_attrs["params"]}
 
     t0 = time.time()
@@ -250,7 +319,7 @@ def main():
     # The current PARAMS are the bar to beat.
     cur = pool.submit(evaluate, dict(strategy.PARAMS)).result()
     print(f"Current PARAMS: objective {cur['objective']:.2f} | public {cur['public']:.2f}/85 | "
-          f"stress {cur['stress']:.2f}/85")
+          f"stress {cur['stress']:.2f}/85 | HID {cur['hid']:.1f}/15")
     if best is None or cur["objective"] >= best["objective"]:
         best = dict(cur, params=dict(strategy.PARAMS))
     adopted_objective = cur["objective"]
@@ -290,7 +359,7 @@ def main():
             for fut in done:
                 st, trial, params = inflight.pop(fut)
                 res = fut.result()
-                for k in ("public", "stress", "public_pass"):
+                for k in ("public", "stress", "hid", "public_pass"):
                     trial.set_user_attr(k, res[k])
                 trial.set_user_attr("params", params)
                 st.tell(trial, res["objective"])
@@ -299,7 +368,7 @@ def main():
                 if res["public_pass"] and res["objective"] > best["objective"]:
                     best = dict(res, params=params)
                     print(f"  {time.strftime('%H:%M:%S')}  new best  objective {res['objective']:.2f} | "
-                          f"public {res['public']:.2f}/85 | stress {res['stress']:.2f}/85")
+                          f"public {res['public']:.2f}/85 | stress {res['stress']:.2f}/85 | HID {res['hid']:.1f}/15")
                 if (not args.no_adopt and best["objective"] > adopted_objective + 1e-9
                         and best["params"] == params):
                     write_params_into_submission(params, best)
@@ -315,7 +384,8 @@ def main():
             if time.time() - last_print > 60:
                 rate = n_done / max(1e-6, time.time() - t0) * 60
                 print(f"[{time.strftime('%H:%M:%S')}] {n_done} tries this run ({rate:.0f}/min) | best objective "
-                      f"{best['objective']:.2f} | public {best['public']:.2f}/85 | stress {best['stress']:.2f}/85")
+                      f"{best['objective']:.2f} | public {best['public']:.2f}/85 | stress {best['stress']:.2f}/85 | "
+                      f"HID {best.get('hid', 0):.1f}/15")
                 last_print = time.time()
     except KeyboardInterrupt:
         stop_reason = "Ctrl+C"
@@ -326,7 +396,8 @@ def main():
         keep_awake(False)
 
     print(f"\nStopped ({stop_reason}). {n_done} tries this run, {total_done + n_done} in total.")
-    print(f"Best: objective {best['objective']:.2f} | public {best['public']:.2f}/85 | stress {best['stress']:.2f}/85")
+    print(f"Best: objective {best['objective']:.2f} | public {best['public']:.2f}/85 | stress {best['stress']:.2f}/85 | "
+          f"HID {best.get('hid', 0):.1f}/15")
     if not args.no_adopt:
         print("Refreshing sim_laps/ with the PARAMS now in team_submission.py ...")
         subprocess.run([sys.executable, os.path.join(ROOT, "simulate.py")], check=False)
