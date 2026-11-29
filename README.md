@@ -1,4 +1,6 @@
-# BC Hacks FSAE EV - Lift-and-Coast
+# BCHacksMotorSport26
+FSAE EV lift-and-coast energy strategy, simulator replay and live HMI for BC Hacks 2026.
+
 
 How it works: the **algorithm** decides coast or go every 0.1 s -> the judges' **test.py**
 simulates the 22 laps with those decisions -> it is **scored** (/85) -> **visualskinky.py**
