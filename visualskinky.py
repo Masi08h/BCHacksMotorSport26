@@ -1150,7 +1150,7 @@ class Esp32Link:
     Mirrors the on-screen wheel to an ESP32 over USB serial (firmware/wheel_receiver/wheel_receiver.ino).
     One line per change, and the same line again every KEEPALIVE_S so the ESP32 knows the laptop is
     there (it switches everything off after 2 s of silence):
-        lap,lap_distance_m,cum_energy_kwh,soc_pct,blue(POWER),red(BRAKE),coast,buzzer_freq_hz,warn
+        lap,lap_distance_m,cum_energy_kwh,soc_pct,power,brake,coast,buzzer_freq_hz,warn
     Never stops the visualiser: on any serial error it says so once and carries on screen-only.
     """
     # USB vendor IDs of the ESP32's own USB port (Espressif) and common USB-serial chips on ESP32 boards.
@@ -1187,8 +1187,8 @@ class Esp32Link:
     def update(self, frame: Dict, cues: "WheelCueState", warn_level: int) -> None:
         if self.ser is None:
             return
-        # Physical wheel: blue = POWER (go), red = BRAKE, coast flag = COAST (both LEDs off);
-        # the ESP32 beeps once on every switch between them.
+        # Which state is on (power / brake / coast); the ESP32 sketch decides what each looks like:
+        # POWER = blue, COAST = blue + red, BRAKE = red + buzzer.
         mode = cues.mode_label
         line = "%d,%.1f,%.3f,%.1f,%d,%d,%d,%d,%d\n" % (
             int(frame.get("lap", 0)), float(frame.get("lap_distance_m", 0.0)),

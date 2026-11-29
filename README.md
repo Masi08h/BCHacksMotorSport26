@@ -70,13 +70,12 @@ python simulate.py --params params/try1.json
 
 `visualskinky.py` mirrors the on-screen wheel to an ESP32 over USB, in every mode (replay and `--live`):
 
-| Wheel | Blue LED (GPIO 5) | Red LED (GPIO 6) |
-| --- | --- | --- |
-| POWER (go) | on | off |
-| COAST | off | off |
-| BRAKE | off | on |
+| Wheel | Blue LED (GPIO 5) | Red LED (GPIO 6) | Buzzer (GPIO 4) |
+| --- | --- | --- | --- |
+| POWER (go) | on | off | off |
+| COAST | on | on | off |
+| BRAKE | off | on | on while braking |
 
-The passive buzzer (GPIO 4) gives one short beep every time the state switches.
 Optional warning LED (`WARN_LED_PIN`): on when the battery is below 5 % or the voltage is near the 392 V cutoff.
 Tested on an ESP32-S3 (board "ESP32S3 Dev Module", USB CDC On Boot: Enabled).
 
@@ -89,6 +88,6 @@ Tested on an ESP32-S3 (board "ESP32S3 Dev Module", USB CDC On Boot: Enabled).
    `--port COM3` picks the port by hand, `--no-serial` runs screen only. The bottom-left panel shows
    `ESP32: COM3 (N ack)` - the ack count goes up as the board confirms each update.
 
-The link sends `lap,lap_distance_m,cum_energy_kwh,soc_pct,blue,red,coast,freq,warn` at 115200 baud on every
+The link sends `lap,lap_distance_m,cum_energy_kwh,soc_pct,power,brake,coast,freq,warn` at 115200 baud on every
 change and every 0.5 s; the board switches everything off if it hears nothing for 2 s. If the cable is pulled,
 the visualiser carries on screen-only. Needs `pip install pyserial`.
