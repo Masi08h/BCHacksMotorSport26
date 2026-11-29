@@ -70,16 +70,18 @@ python simulate.py --params params/try1.json
 
 `visualskinky.py` mirrors the on-screen wheel to an ESP32 over USB, in every mode (replay and `--live`):
 
-| Wheel | Blue LED | Red LED | Buzzer |
-| --- | --- | --- | --- |
-| POWER | on | off | off |
-| COAST | off | on | on (1050 Hz) |
-| BRAKE | off | off | off |
+| Wheel | Blue LED (GPIO 5) | Red LED (GPIO 6) |
+| --- | --- | --- |
+| POWER (go) | on | off |
+| COAST | off | off |
+| BRAKE | off | on |
 
-Optional warning LED: on when the battery is below 5 % or the voltage is near the 392 V cutoff.
+The passive buzzer (GPIO 4) gives one short beep every time the state switches.
+Optional warning LED (`WARN_LED_PIN`): on when the battery is below 5 % or the voltage is near the 392 V cutoff.
+Tested on an ESP32-S3 (board "ESP32S3 Dev Module", USB CDC On Boot: Enabled).
 
-1. Open `firmware/wheel_receiver/wheel_receiver.ino` in the Arduino IDE, set `BLUE_LED_PIN`, `RED_LED_PIN`,
-   `BUZZER_PIN` (and `WARN_LED_PIN` if you have one) to your wiring, and flash it (board: ESP32 Dev Module).
+1. Open `firmware/wheel_receiver/wheel_receiver.ino` in the Arduino IDE, check `BLUE_LED_PIN`, `RED_LED_PIN`,
+   `BUZZER_PIN` (and `WARN_LED_PIN` if you have one) match your wiring, and flash it.
 2. Plug the ESP32 in and run the visualiser as usual - the ESP32 is found automatically:
    ```
    python visualskinky.py --live data/hid/hid_test_1_nominal_push.csv
@@ -87,6 +89,6 @@ Optional warning LED: on when the battery is below 5 % or the voltage is near th
    `--port COM3` picks the port by hand, `--no-serial` runs screen only. The bottom-left panel shows
    `ESP32: COM3 (N ack)` - the ack count goes up as the board confirms each update.
 
-The link sends `lap,lap_distance_m,cum_energy_kwh,soc_pct,blue,red,buzzer,freq,warn` at 115200 baud on every
+The link sends `lap,lap_distance_m,cum_energy_kwh,soc_pct,blue,red,coast,freq,warn` at 115200 baud on every
 change and every 0.5 s; the board switches everything off if it hears nothing for 2 s. If the cable is pulled,
 the visualiser carries on screen-only. Needs `pip install pyserial`.
