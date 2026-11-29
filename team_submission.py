@@ -31,38 +31,38 @@ LAP_M = 993.85
 PACK_KWH = 5.04
 MIN_CORNER_M = 40.0  # fixed: never cue in a corner tighter than this, whatever PARAMS say
 
-# AUTO-TUNED by optimize.py 2026-11-28 22:45 | public 65.91/85 | stress 63.93/85 | objective 64.92
+# AUTO-TUNED by optimize.py 2026-11-28 23:13 | public 63.67/85 | stress 61.49/85 | HID 7.9/15 | objective 70.45
 PARAMS = {
     # --- Where to lift ---------------------------------------------------------
-    "lift_start_m": 26.50,     # start the cue this far before the braking zone (m)       [default 35]
-    "lift_end_m": 18.22,       # stop the cue this far before the braking zone (m)        [default 10]
-    "tight_corner_m": 40.00,   # never cue in a corner tighter than this radius (m; never below 40) [default 40]
-    "min_speed_kmh": 69.82,    # only cue above this speed (km/h); 0 = any speed          [default 0]
-    "min_throttle_pct": 40.50, # only start a cue if the driver is on at least this throttle (%) [default 0]
+    "lift_start_m": 26.98,     # start the cue this far before the braking zone (m)       [default 35]
+    "lift_end_m": 19.27,       # stop the cue this far before the braking zone (m)        [default 10]
+    "tight_corner_m": 42.67,   # never cue in a corner tighter than this radius (m; never below 40) [default 40]
+    "min_speed_kmh": 66.35,    # only cue above this speed (km/h); 0 = any speed          [default 0]
+    "min_throttle_pct": 38.44, # only start a cue if the driver is on at least this throttle (%) [default 0]
 
     # --- Hold the cue steady (anti-chatter) -----------------------------------
-    "latch": True,            # once a cue starts, hold it until the brakes / lift_end_m
+    "latch": False,            # once a cue starts, hold it until the brakes / lift_end_m
 
     # --- Coast cue: driver already off the throttle on the approach (free) -----
     "coast_cue": True,              # give the coast cue at all
-    "coast_cue_start_m": 85.00,     # earliest distance before the braking zone (m)
-    "coast_cue_end_m": 10.00,       # stop this far before the braking zone (m)
-    "coast_cue_max_throttle_pct": 5.00,  # only start if throttle is at/below this (%)
-    "coast_cue_release_pct": 25.00, # drop the cue if the driver goes back above this throttle (%)
-    "coast_cue_min_speed_kmh": 40.00,    # only above this speed (km/h)
-    "coast_cue_min_s": 0.50,        # only start if >= this many seconds of approach are left (s)
-    "coast_cue_brake_clear_s": 0.30,     # only start if the brake has been off this long (s)
+    "coast_cue_start_m": 83.11,     # earliest distance before the braking zone (m)
+    "coast_cue_end_m": 10.44,       # stop this far before the braking zone (m)
+    "coast_cue_max_throttle_pct": 4.77,  # only start if throttle is at/below this (%)
+    "coast_cue_release_pct": 18.64, # drop the cue if the driver goes back above this throttle (%)
+    "coast_cue_min_speed_kmh": 55.27,    # only above this speed (km/h)
+    "coast_cue_min_s": 0.74,        # only start if >= this many seconds of approach are left (s)
+    "coast_cue_brake_clear_s": 0.09,     # only start if the brake has been off this long (s)
 
     # --- Energy budget: lift longer when the battery is behind plan -----------
-    "target_soc_pct": 18.87,   # SoC we want to finish the stint with (%)                [default 5]
-    "budget_gain_m": 9.39,    # extra lift metres per 1% of projected SoC shortfall; 0 = off [default 0]
-    "lift_start_max_m": 57.24, # the budget can never start a lift earlier than this (m) [default 85]
-    "lift_start_min_m": 16.68, # ...or later than this (m) when we are ahead of plan     [default 15]
-    "budget_after_pct": 15.74,  # ignore the budget for the first N% of the stint (noisy start)
+    "target_soc_pct": 25.12,   # SoC we want to finish the stint with (%)                [default 5]
+    "budget_gain_m": 12.54,    # extra lift metres per 1% of projected SoC shortfall; 0 = off [default 0]
+    "lift_start_max_m": 69.63, # the budget can never start a lift earlier than this (m) [default 85]
+    "lift_start_min_m": 20.00, # ...or later than this (m) when we are ahead of plan     [default 15]
+    "budget_after_pct": 16.43,  # ignore the budget for the first N% of the stint (noisy start)
 
     # --- Voltage guard: lift early when the pack sags near the 392 V cutoff ---
-    "v_guard_v": 401.55,         # if smoothed voltage is below this, use lift_start_max_m; 0 = off
-    "v_filter_alpha": 0.39,    # voltage smoothing: weight of the newest sample (0-1)
+    "v_guard_v": 405.61,         # if smoothed voltage is below this, use lift_start_max_m; 0 = off
+    "v_filter_alpha": 0.21,    # voltage smoothing: weight of the newest sample (0-1)
 }
 
 
