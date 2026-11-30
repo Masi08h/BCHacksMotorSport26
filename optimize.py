@@ -1,6 +1,6 @@
 """
 Overnight optimizer: searches for better PARAMS with Optuna, scoring every try with the
-official test.py simulator, and automatically makes the best verified result the default.
+official test.py simulator, and makes the best verified result the default.
 
     python optimize.py                 # run until Ctrl+C (or create a file called STOP)
     python optimize.py --hours 8       # run for 8 hours, then finish up
@@ -13,21 +13,17 @@ How a try is scored
   public  - the 5 public datasets, weighted exactly as test.py weights them (/85)
   stress  - 9 Monte Carlo variants standing in for the judges' hidden test: every dataset with
             a weaker battery (+25 % resistance), the two low-SoC drivers with +30 %, and two
-            datasets with random sensor noise (fixed seeds, so every try sees the same variants)
-  hid     - live-judging check on the 3 single-lap HID test files (/15, like the HMI rubric):
-            the rows go straight through step() as the judges will feed them; points for a
-            cue on every real corner approach, minus points for short flickering pulses
-  objective = 0.5 * public + 0.5 * stress + hid  (a try that only wins the public files loses)
+            datasets with sensor noise (fixed seeds, so every try sees the same variants)
+  hid     - live-judging check on the 3 single-lap HID files (/15, like the HMI rubric)
+  objective = 0.5 * public + 0.5 * stress + hid
 
-When a try beats the best so far and passes every safety gate on the public datasets, it is
-written straight into PARAMS in team_submission.py (and params/best.json). When the run ends,
-simulate.py re-runs so sim_laps/ and the visualiser show the new best.
+A new best that passes every safety gate on the public datasets is written straight into
+PARAMS in team_submission.py; when the run ends simulate.py refreshes sim_laps/.
 """
 
 import argparse
 import ctypes
 import json
-import math
 import os
 import re
 import signal
@@ -53,19 +49,19 @@ DATA = os.path.join(ROOT, "data")
 SUBMISSION = os.path.join(ROOT, "team_submission.py")
 OPT_DIR = os.path.join(ROOT, "optuna")
 STOP_FILE = os.path.join(ROOT, "STOP")
-# Bump when the scoring changes: each version keeps its own journal, so old scores never mix in.
+# Bump when the scoring changes: each version gets its own journal so old scores never mix in.
 OBJECTIVE_VERSION = 2
 HID_FILES = ["hid_test_1_nominal_push.csv", "hid_test_2_low_soc_sag.csv", "hid_test_3_noisy_chatter.csv"]
 
-# Search space: name -> (low, high) for numbers, or a list of choices.
+# name -> (low, high), or a list of choices
 SPACE = {
     "lift_start_m": (15.0, 85.0),
     "lift_end_m": (0.0, 25.0),
-    "tight_corner_m": (40.0, 60.0),  # the judges watch for cues in corners < 40 m: never below 40
+    "tight_corner_m": (40.0, 60.0),  # judges watch for cues in corners < 40 m
     "coast_cue": [True, False],
     "coast_cue_start_m": (30.0, 85.0),
     "coast_cue_end_m": (10.0, 30.0),
-    "coast_cue_max_throttle_pct": (0.0, 5.0),  # <= 5 %: test.py does not cut power, so the cue is free
+    "coast_cue_max_throttle_pct": (0.0, 5.0),  # test.py only cuts power above 5 %, so the cue stays free
     "coast_cue_release_pct": (5.0, 50.0),
     "coast_cue_min_speed_kmh": (0.0, 90.0),
     "coast_cue_min_s": (0.0, 2.0),
@@ -83,8 +79,7 @@ SPACE = {
 }
 
 PUBLIC = list(official.PUBLIC_DATASETS)  # (name, file, ir_scale, weight)
-# Monte Carlo stress variants: (name, file, ir_scale, noise_seed or None)
-STRESS = [(f"{n}_ir1.25", f, 1.25, None) for n, f, _, _ in PUBLIC] + [
+STRESS = [(f"{n}_ir1.25", f, 1.25, None) for n, f, _, _ in PUBLIC] + [  # (name, file, ir_scale, noise_seed)
     ("ds1_ir1.30", "BC_Hacks_unmanaged_energy.csv", 1.30, None),
     ("ds5_ir1.30", "BC_Hacks_time_optimized.csv", 1.30, None),
     ("ds2_noise", "BC_Hacks_Lift_and_cost.csv", 1.0, 11),
@@ -95,23 +90,20 @@ _W = {}  # per-worker cache
 
 
 def _worker_init():
-    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C is handled by the main process
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C belongs to the main process
     _W["track"] = official.load_clean_csv(os.path.join(DATA, "track.csv"))
-    _W["runs"] = []
-    for name, fname, ir, weight in PUBLIC:
-        _W["runs"].append(("public", name, _load(fname, None), ir, weight))
-    for name, fname, ir, seed in STRESS:
-        _W["runs"].append(("stress", name, _load(fname, seed), ir, 1.0))
-    # "Never lift" baselines do not depend on our params: compute once per worker.
+    _W["runs"] = [("public", name, _load(fname, None), ir, w) for name, fname, ir, w in PUBLIC]
+    _W["runs"] += [("stress", name, _load(fname, seed), ir, 1.0) for name, fname, ir, seed in STRESS]
+    # The "never lift" baselines don't depend on params: once per worker, not per try.
     _W["orig"] = {name: official.simulate_trace(df, _W["track"], lambda t, k: {"lift_cue": 0}, ir)[1]
                   for _, name, df, ir, _ in _W["runs"]}
     _W["hid"] = [_hid_rows(f) for f in HID_FILES]
 
 
 def _hid_rows(fname):
-    """The (telemetry, track) packets of one HID lap, plus each row's approach id and judge window."""
+    """(telemetry, track, in_judge_window) per row, built exactly like test.py's packets."""
     df = official.load_clean_csv(os.path.join(DATA, "hid", fname))
-    rows, approach, in_brake_zone = [], 0, False
+    rows = []
     for _, r in df.iterrows():
         pkt = {k: float(r[k]) for k in ("time_s", "lap_distance_m", "total_distance_m", "speed_kmh",
                                         "throttle_pct", "brake_pct", "bus_voltage_v", "bus_current_a",
@@ -119,12 +111,9 @@ def _hid_rows(fname):
         pkt["lap"], pkt["total_laps"] = int(r["lap"]), official.TOTAL_LAPS
         ctx = official.lookup_track_context(_W["track"], pkt["lap_distance_m"])
         braking = pkt["brake_pct"] > 0 or ctx["braking_zone"] == 1
-        if braking and not in_brake_zone:
-            approach += 1  # a braking zone starts: the next rows belong to the next approach
-        in_brake_zone = braking
         # The judges' window: 10-85 m before braking, off the brakes, not in a corner < 40 m.
-        window = (10.0 <= ctx["dist_to_next_brake_m"] <= 85.0 and not braking and ctx["corner_radius_m"] >= 40.0)
-        rows.append((pkt, ctx, approach, window))
+        window = 10.0 <= ctx["dist_to_next_brake_m"] <= 85.0 and not braking and ctx["corner_radius_m"] >= 40.0
+        rows.append((pkt, ctx, window))
     return rows
 
 
@@ -142,16 +131,15 @@ def _runs(flags):
 
 def hid_points(params):
     """
-    0-15: how the cues would look in the live HMI judging, on the 3 HID laps.
-    coverage - share of the judges' approach windows lasting >= 0.5 s (10-85 m before braking,
-               brake off, corner >= 40 m) where the cue is on for at least half the window
-    flicker  - every cue blip shorter than 0.3 s costs 10 % of that lap's points
-    (on this twisty track no window is longer than ~0.8 s at HID-lap speeds)
+    0-15: how the cues would look in the live HMI judging on the 3 HID laps.
+    coverage: share of judge windows >= 0.5 s where the cue is on for at least half the window.
+    flicker:  every cue blip shorter than 0.3 s costs 10 % of that lap's points.
+    No window on this track is longer than ~0.8 s at HID-lap speeds, hence the short thresholds.
     """
     total = 0.0
     for rows in _W["hid"]:
         step = strategy.make_step(params)
-        cues = [step(dict(p), dict(c))["lift_cue"] for p, c, _, _ in rows]
+        cues = [step(dict(p), dict(c))["lift_cue"] for p, c, _ in rows]
         windows = [(s, n) for s, n in _runs(w for *_, w in rows) if n >= 5]
         covered = sum(1 for s, n in windows if sum(cues[s:s + n]) >= 0.5 * n)
         coverage = covered / len(windows) if windows else 1.0
@@ -162,7 +150,7 @@ def hid_points(params):
 
 def _load(fname, noise_seed):
     df = official.load_clean_csv(os.path.join(DATA, fname))
-    if noise_seed is not None:  # sensor noise, like the judges' noisy phase
+    if noise_seed is not None:
         rng = np.random.default_rng(noise_seed)
         n = len(df)
         df["speed_kmh"] = (df["speed_kmh"] + rng.normal(0, 1.5, n)).clip(lower=0)
@@ -172,7 +160,7 @@ def _load(fname, noise_seed):
 
 
 def score_scenario(orig, mod):
-    """Exactly test.py's evaluate_scenario scoring. Returns (score, passed_gates)."""
+    """test.py's evaluate_scenario scoring, without re-running the baseline. -> (score, passed_gates)"""
     if (mod["norm_final_soc"] < official.MIN_SOC_RESERVE_PCT or mod["min_v"] < official.V_CUTOFF
             or mod["max_p_kw"] > official.P_DC_LIMIT_KW + 0.1):
         return 0.0, False
@@ -188,23 +176,21 @@ def score_scenario(orig, mod):
 def evaluate(params):
     pub_sum = pub_w = 0.0
     stress = []
-    all_public_pass = True
-    detail = {}
+    public_pass = True
     for kind, name, df, ir, weight in _W["runs"]:
         _, mod = official.simulate_trace(df, _W["track"], strategy.make_step(params), ir)
         s, ok = score_scenario(_W["orig"][name], mod)
-        detail[name] = round(s, 2)
         if kind == "public":
             pub_sum += s * weight
             pub_w += weight
-            all_public_pass &= ok
+            public_pass &= ok
         else:
             stress.append(s)
     public = pub_sum / pub_w
     stress_avg = sum(stress) / len(stress)
     hid = hid_points(params)
     return {"objective": 0.5 * public + 0.5 * stress_avg + hid, "public": public, "stress": stress_avg,
-            "hid": hid, "public_pass": all_public_pass, "detail": detail}
+            "hid": hid, "public_pass": public_pass}
 
 
 def suggest(trial):
@@ -217,7 +203,7 @@ def suggest(trial):
 
 
 def write_params_into_submission(params, info):
-    """Replace each PARAMS value in team_submission.py in place, keeping the comments."""
+    """Rewrite the PARAMS values in team_submission.py in place, keeping its layout and comments."""
     with open(SUBMISSION, encoding="utf-8") as f:
         src = f.read()
     for k, v in params.items():
@@ -231,6 +217,7 @@ def write_params_into_submission(params, info):
         src = re.sub(r"# AUTO-TUNED[^\n]*", lambda m: stamp, src, count=1)
     else:
         src = src.replace("PARAMS = {", stamp + "\nPARAMS = {", 1)
+    # Write-then-rename: test.py or the visualiser may be reading the file at the same moment.
     tmp = SUBMISSION + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(src)
@@ -244,30 +231,26 @@ def write_params_into_submission(params, info):
 
 
 def keep_awake(on):
-    """Stop Windows from sleeping while the optimizer runs (released when it ends)."""
     if os.name == "nt":
         ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
         ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0))
 
 
 def in_space(params):
-    """The searchable values of params, clamped into the search ranges (e.g. v_guard 0 = off -> 380)."""
-    out = {}
-    for k, spec in SPACE.items():
-        v = params[k]
-        out[k] = v if isinstance(spec, list) else min(spec[1], max(spec[0], float(v)))
-    return out
+    """params clamped into SPACE (e.g. v_guard_v 0 = off becomes 380), as Optuna requires."""
+    return {k: params[k] if isinstance(spec, list) else min(spec[1], max(spec[0], float(params[k])))
+            for k, spec in SPACE.items()}
 
 
 def make_sampler(round_no, best_params, seed):
-    """Round 0 explores with TPE; later rounds run CMA-ES, alternating a tight search around
-    the best so far with a wide restart from a random point (so it does not get stuck)."""
+    """Round 0 explores with TPE; later rounds run CMA-ES, alternating a tight search around the
+    best so far with a wide restart from a random point so it doesn't get stuck."""
     if round_no == 0:
         return optuna.samplers.TPESampler(multivariate=True, n_startup_trials=40, seed=seed), "TPE explore"
     indep = optuna.samplers.TPESampler(seed=seed)
     if round_no % 2 == 1 and best_params:
         x0 = {k: v for k, v in in_space(best_params).items() if not isinstance(SPACE[k], list)}
-        # sigma0 is on Optuna's 0-1 scaled ranges: 0.08 = steps of ~8 % of each range
+        # sigma0 is in Optuna's 0-1 scaled space: steps of ~8 % of each range
         return (optuna.samplers.CmaEsSampler(x0=x0, sigma0=0.08, popsize=30, seed=seed, independent_sampler=indep,
                                              warn_independent_sampling=False), "CMA-ES refine around best")
     return (optuna.samplers.CmaEsSampler(popsize=30, seed=seed, independent_sampler=indep,
@@ -291,21 +274,20 @@ def main():
     if os.path.exists(STOP_FILE):
         os.remove(STOP_FILE)
     optuna.logging.set_verbosity(optuna.logging.WARNING)
-    storage = JournalStorage(JournalFileBackend(journal, lock_obj=JournalFileOpenLock(journal)))  # Windows-safe lock
+    # The default lock uses symlinks, which Windows only allows with admin rights.
+    storage = JournalStorage(JournalFileBackend(journal, lock_obj=JournalFileOpenLock(journal)))
 
-    # Resume: the best try of every earlier round.
     best = None
     old_rounds = sorted(s.study_name for s in optuna.get_all_study_summaries(storage))
     total_done = 0
     for name in old_rounds:
-        st = optuna.load_study(study_name=name, storage=storage)
-        done = [t for t in st.trials if t.state == optuna.trial.TrialState.COMPLETE]
+        done = [t for t in optuna.load_study(study_name=name, storage=storage).trials
+                if t.state == optuna.trial.TrialState.COMPLETE]
         total_done += len(done)
         for t in done:
             if t.user_attrs.get("public_pass") and (best is None or t.value > best["objective"]):
                 best = {"objective": t.value, "public": t.user_attrs["public"], "stress": t.user_attrs["stress"],
-                        "hid": t.user_attrs.get("hid", 0.0),
-                        "params": t.user_attrs["params"]}
+                        "hid": t.user_attrs.get("hid", 0.0), "params": t.user_attrs["params"]}
 
     t0 = time.time()
     deadline = t0 + args.hours * 3600 if args.hours > 0 else None
@@ -316,14 +298,13 @@ def main():
         keep_awake(True)
 
     pool = ProcessPoolExecutor(max_workers=args.workers, initializer=_worker_init)
-    # The current PARAMS are the bar to beat.
     cur = pool.submit(evaluate, dict(strategy.PARAMS)).result()
     print(f"Current PARAMS: objective {cur['objective']:.2f} | public {cur['public']:.2f}/85 | "
           f"stress {cur['stress']:.2f}/85 | HID {cur['hid']:.1f}/15")
     if best is None or cur["objective"] >= best["objective"]:
         best = dict(cur, params=dict(strategy.PARAMS))
     adopted_objective = cur["objective"]
-    if not args.no_adopt and best["objective"] > adopted_objective + 1e-9:  # an earlier run found better
+    if not args.no_adopt and best["objective"] > adopted_objective + 1e-9:
         write_params_into_submission(best["params"], best)
         adopted_objective = best["objective"]
         print(f"Earlier run's best (objective {best['objective']:.2f}) written into team_submission.py PARAMS")
@@ -349,12 +330,10 @@ def main():
                 stop_reason = "STOP file"
             if stop_reason and not inflight:
                 break
-            while not stop_reason and len(inflight) < args.workers * 2:
+            while not stop_reason and len(inflight) < args.workers * 2:  # keep every worker busy
                 trial = study.ask()
                 params = suggest(trial)
                 inflight[pool.submit(evaluate, params)] = (study, trial, params)
-            if not inflight:
-                break
             done, _ = wait(list(inflight), timeout=5.0, return_when=FIRST_COMPLETED)
             for fut in done:
                 st, trial, params = inflight.pop(fut)
@@ -369,12 +348,11 @@ def main():
                     best = dict(res, params=params)
                     print(f"  {time.strftime('%H:%M:%S')}  new best  objective {res['objective']:.2f} | "
                           f"public {res['public']:.2f}/85 | stress {res['stress']:.2f}/85 | HID {res['hid']:.1f}/15")
-                if (not args.no_adopt and best["objective"] > adopted_objective + 1e-9
-                        and best["params"] == params):
-                    write_params_into_submission(params, best)
-                    adopted_objective = best["objective"]
-                    print("           -> written into team_submission.py PARAMS")
-            if n_this_round >= args.round_trials and not stop_reason:  # next round
+                    if not args.no_adopt:
+                        write_params_into_submission(params, best)
+                        adopted_objective = best["objective"]
+                        print("           -> written into team_submission.py PARAMS")
+            if n_this_round >= args.round_trials and not stop_reason:
                 round_no += 1
                 n_this_round = 0
                 sampler, label = make_sampler(round_no, best["params"], seed=round_no)

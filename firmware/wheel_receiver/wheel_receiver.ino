@@ -1,29 +1,26 @@
-// wheel_receiver.ino - ESP32 / ESP32-S3 sketch: the physical steering-wheel cue.
+// Steering-wheel cue for the ESP32-S3, driven by visualskinky.py over USB serial (115200 baud).
 //
-// visualskinky.py sends one line per update over USB serial (115200 baud), whenever the
-// wheel changes and every 0.5 s otherwise:
-//   lap,lap_distance_m,cum_energy_kwh,soc_pct,power,brake,coast,buzzer_freq_hz,warn\n
-//   e.g.  3,412.5,0.861,88.2,1,0,0,1050,0     (power / brake / coast: which state is on)
-// and this sketch shows it on the wheel:
-//   POWER (go):  blue LED on
-//   COAST:       blue and red LEDs on
-//   BRAKE:       red LED on, buzzer sounding while braking
-//   warn: 0 = none, 1 = low battery (< 5 % SoC), 2 = voltage near the 392 V cutoff
-//         -> lights WARN_LED_PIN steadily if you wire one (set it below; -1 = no warning LED).
+// One line per change, repeated every 0.5 s as a keep-alive:
+//   lap,lap_distance_m,cum_energy_kwh,soc_pct,power,brake,coast,buzzer_freq_hz[,warn]
 //
-// Board: ESP32-S3 (Arduino IDE: "ESP32S3 Dev Module", USB CDC On Boot: Enabled).
-// SET THE PINS BELOW to match your wiring. The buzzer is a passive one, driven with tone().
+//   POWER  blue
+//   COAST  blue + red
+//   BRAKE  red, buzzer on while braking
+//   warn   0 none, 1 SoC < 5 %, 2 voltage near the 392 V cutoff (lights WARN_LED_PIN if wired)
+//
+// Arduino IDE: "ESP32S3 Dev Module" with USB CDC On Boot enabled, otherwise Serial is not the USB port.
 
-const int BLUE_LED_PIN = 5;   // on for POWER and COAST
-const int RED_LED_PIN = 6;    // on for COAST and BRAKE
-const int BUZZER_PIN = 4;     // passive buzzer: sounds while braking
-const int WARN_LED_PIN = -1;  // optional low-battery LED pin, -1 = none
+const int BLUE_LED_PIN = 5;
+const int RED_LED_PIN = 6;
+const int BUZZER_PIN = 4;     // passive buzzer, needs tone()
+const int WARN_LED_PIN = -1;  // -1 = not wired
 
-const unsigned long LINK_TIMEOUT_MS = 2000;  // no line for this long -> everything off (safe)
+// If the laptop stops sending (crash, cable pulled) don't leave a stale cue on the wheel.
+const unsigned long LINK_TIMEOUT_MS = 2000;
 
 String buf;
 unsigned long lastLineMs = 0;
-int lastFreq = -1;  // tone currently playing (-1 = silent)
+int lastFreq = -1;  // -1 = silent; avoids restarting tone() on every keep-alive line
 
 void setLeds(bool blue, bool red, int warn) {
   digitalWrite(BLUE_LED_PIN, blue ? HIGH : LOW);
@@ -44,7 +41,6 @@ void setBuzzer(int freq) {
 }
 
 void handleLine(const String &line) {
-  // Split on commas: 8 fields required, a 9th (warn) optional.
   String f[9];
   int n = 0, start = 0;
   for (int i = 0; i <= (int)line.length() && n < 9; i++) {
@@ -61,14 +57,13 @@ void handleLine(const String &line) {
   bool power = f[4].toInt() != 0;
   bool brake = f[5].toInt() != 0;
   bool coast = f[6].toInt() != 0;
-  int freq = f[7].toInt();
   int warn = n >= 9 ? f[8].toInt() : 0;
 
-  setLeds(power || coast, brake || coast, warn);  // blue = go / coast, red = coast / brake
-  setBuzzer(brake ? freq : 0);                    // buzzer only while braking
+  setLeds(power || coast, brake || coast, warn);
+  setBuzzer(brake ? f[7].toInt() : 0);
   lastLineMs = millis();
 
-  // Echo back (visualskinky.py counts these and shows "ESP32 ... ack" on screen).
+  // visualskinky.py counts these ACKs and shows them on screen as link health.
   Serial.print("ACK lap ");
   Serial.print(f[0]);
   Serial.print(" soc ");
@@ -93,12 +88,12 @@ void loop() {
       buf.trim();
       if (buf.length()) handleLine(buf);
       buf = "";
-    } else if (buf.length() < 95) {
+    } else if (buf.length() < 95) {  // drop runaway lines instead of growing the heap
       buf += c;
     }
   }
   if (lastLineMs && millis() - lastLineMs > LINK_TIMEOUT_MS) {
-    setLeds(false, false, 0);  // laptop stopped sending: go quiet
+    setLeds(false, false, 0);
     setBuzzer(0);
     lastLineMs = 0;
   }

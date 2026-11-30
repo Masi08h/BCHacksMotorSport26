@@ -2,7 +2,7 @@
 Run the strategy through the official test.py simulator, score it, and save the
 simulated laps so visualskinky.py can play them back.
 
-    python simulate.py                                  # default algorithm, all 5 datasets
+    python simulate.py                                  # current PARAMS, all 5 datasets
     python simulate.py --set lift_start_m=60            # tweak one value
     python simulate.py --set budget_gain_m=8 v_guard_v=400
     python simulate.py --params params/my_try.json      # load a set of values from a file
@@ -21,11 +21,18 @@ import os
 import sys
 import warnings
 
+import numpy as np
+import pandas as pd
+
 warnings.filterwarnings("ignore", category=SyntaxWarning)  # test.py has harmless "\_" escapes
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
-import test as official  # noqa: E402  (the organisers' harness, unmodified)
+import test as official  # noqa: E402
+
+FULL_COLUMNS = ["time_s", "lap", "stint_phase", "lap_time_s", "lap_distance_m", "total_distance_m", "speed_kmh",
+                "motor_rpm", "throttle_pct", "brake_pct", "lift_and_coast_active", "motor_torque_nm", "dc_power_kw",
+                "bus_voltage_v", "bus_current_a", "soc_pct", "cum_energy_kwh", "pos_x_m", "pos_z_m", "g_lat", "g_long"]
 
 
 def load_strategy(path):
@@ -36,9 +43,8 @@ def load_strategy(path):
 
 
 def parse_value(text):
-    low = text.lower()
-    if low in ("true", "false"):
-        return low == "true"
+    if text.lower() in ("true", "false"):
+        return text.lower() == "true"
     try:
         return float(text)
     except ValueError:
@@ -68,7 +74,7 @@ def main():
         name, _, value = item.partition("=")
         overrides[name] = parse_value(value)
     params = dict(strat.PARAMS, **overrides)
-    strat.make_step(params)  # fail fast on unknown names
+    strat.make_step(params)  # raises on a misspelt name before anything is written
 
     if args.save_params:
         os.makedirs(os.path.dirname(os.path.abspath(args.save_params)), exist_ok=True)
@@ -94,17 +100,14 @@ def main():
     summary = {"params": params, "changed": overrides, "datasets": {}}
     for name, filename, ir_scale, weight in suite:
         df = official.load_clean_csv(os.path.join(args.data_dir, filename))
-
-        # Official score (runs baseline + our strategy and writes the comparison plot).
         res, _ = official.evaluate_scenario(name, df, track_df, strat.make_step(params),
                                             ir_scale=ir_scale, plots_dir=args.plots_dir)
-        # Same simulation again to keep the step-by-step trace for the visualiser.
+        # evaluate_scenario doesn't return the trace, so run the (deterministic) simulation again.
         trace, _ = official.simulate_trace(df, track_df, strat.make_step(params), ir_scale=ir_scale)
         save_trace(trace, df, os.path.join(args.out_dir, f"{name}.csv"))
         if args.full_csv_dir:
             os.makedirs(args.full_csv_dir, exist_ok=True)
-            save_full_csv(trace, df, os.path.join(args.full_csv_dir,
-                                                  os.path.splitext(filename)[0] + "_strategy.csv"))
+            save_full_csv(trace, df, os.path.join(args.full_csv_dir, os.path.splitext(filename)[0] + "_strategy.csv"))
 
         b = res.score_breakdown
         print(f"{name:<18} {'PASS' if res.passed_gate else 'FAIL':<6} "
@@ -125,29 +128,20 @@ def main():
         }
 
     summary["weighted_score"] = round(weighted / total_w, 2)
-    if args.dataset == "all":  # the visualiser reads this; only a full run gives a full picture
+    if args.dataset == "all":  # a partial run would hand the visualiser an incomplete scoreboard
         with open(os.path.join(args.out_dir, "scores.json"), "w") as f:
             json.dump(summary, f, indent=2)
     print(f"\nWeighted score: {weighted / total_w:.2f} / 85   (public datasets only; judges add a hidden one)")
     print(f"Simulated laps saved in {os.path.relpath(args.out_dir, ROOT)}  ->  watch them: python visualskinky.py")
 
 
-FULL_COLUMNS = ["time_s", "lap", "stint_phase", "lap_time_s", "lap_distance_m", "total_distance_m", "speed_kmh",
-                "motor_rpm", "throttle_pct", "brake_pct", "lift_and_coast_active", "motor_torque_nm", "dc_power_kw",
-                "bus_voltage_v", "bus_current_a", "soc_pct", "cum_energy_kwh", "pos_x_m", "pos_z_m", "g_lat", "g_long"]
-
-
 def save_full_csv(trace, src, path):
     """
-    The simulated race as a full race log, same 21 columns as the BC_Hacks_*.csv files.
-    Taken from test.py's simulation: time, speed, power, voltage, SoC, energy, lift cue.
-    Kept from the source log (same place on track, same driver inputs): lap, phase, distances,
-    positions, brake. Derived from those: throttle (0 where our cue cut the power), motor rpm
-    (fixed gear: scales with speed), torque (power / shaft speed, max 150 Nm), current
-    (power / voltage), lateral g (scales with speed^2), longitudinal g (from the speed change).
+    The simulated race as a full race log, same columns as the BC_Hacks_*.csv files.
+    Time, speed, power, voltage, SoC, energy and the cue come from test.py's simulation; position,
+    lap, phase and brake from the source log. rpm scales with speed (single fixed gear), torque is
+    power / shaft speed capped at the motor's 150 Nm, and lateral g scales with speed^2.
     """
-    import numpy as np
-    import pandas as pd
     v_sim = trace["speed_kmh"].values
     v_src = src["speed_kmh"].values
     ratio = np.where(v_src > 1.0, v_sim / np.maximum(v_src, 1.0), 1.0)
@@ -160,7 +154,7 @@ def save_full_csv(trace, src, path):
     lap_start = pd.Series(t).groupby(lap).transform("min").values
     dv = np.diff(v_sim / 3.6, prepend=v_sim[0] / 3.6)
     dt = np.diff(t, prepend=t[0] - 0.1)
-    cut = (trace["lift_cue"].values == 1) & (src["throttle_pct"].values > 5.0)  # test.py cut the power here
+    cut = (trace["lift_cue"].values == 1) & (src["throttle_pct"].values > 5.0)  # where test.py cut the power
     out = pd.DataFrame({
         "time_s": t.round(2),
         "lap": lap,
@@ -188,11 +182,10 @@ def save_full_csv(trace, src, path):
 
 
 def save_trace(trace, src, path):
-    """Simulated stint + the driver inputs from the source log, in the visualiser's format."""
     out = trace.copy()
     out["orig_speed_kmh"] = src["speed_kmh"].values
     out["brake_pct"] = src["brake_pct"].values
-    # When we cue a lift on throttle the simulator cuts power: show the driver off the pedal.
+    # test.py cuts the power when we cue on throttle; show the driver off the pedal there.
     lifted = (out["lift_cue"] == 1) & (src["throttle_pct"].values > 5.0)
     out["throttle_pct"] = src["throttle_pct"].where(~lifted, 0.0).values
     out["total_laps"] = int(src["lap"].max())
